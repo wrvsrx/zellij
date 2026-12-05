@@ -33,6 +33,7 @@ pub static ZELLIJ_DEFAULT_THEMES: Dir = include_dir!("$CARGO_MANIFEST_DIR/assets
 
 pub const DEFAULT_THEME_NAME: &str = "default";
 pub const DEFAULT_LIGHT_THEME_NAME: &str = "default-light";
+pub const TERMINAL_THEME_NAME: &str = "terminal";
 
 pub const CLIENT_SERVER_CONTRACT_VERSION: usize = 1;
 

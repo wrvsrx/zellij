@@ -10101,6 +10101,58 @@ fn non_empty_reply_bypasses_synthesis() {
     );
 }
 
+#[test]
+fn dynamic_terminal_theme_updates_screen_styling_from_osc_replies() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, _capture) = create_new_screen_with_forward_capture(size);
+    screen.dynamic_terminal_theme = true;
+
+    assert!(screen.update_terminal_background_color("rgb:1e1e/1e1e/2e2e".to_string()));
+    assert!(screen.update_terminal_foreground_color("rgb:cdcd/d6d6/f4f4".to_string()));
+    assert_eq!(
+        screen.style.colors.text_unselected.background,
+        zellij_utils::data::PaletteColor::Rgb((0x1e, 0x1e, 0x2e))
+    );
+    assert_eq!(
+        screen.style.colors.text_unselected.base,
+        zellij_utils::data::PaletteColor::Rgb((0xcd, 0xd6, 0xf4))
+    );
+    assert!(matches!(
+        screen.style.colors.exit_code_success.base,
+        zellij_utils::data::PaletteColor::EightBit(2)
+    ));
+
+    assert!(screen.update_terminal_color_registers(vec![
+        (1, "rgb:f3f3/8b8b/a8a8".to_string()),
+        (2, "rgb:a6a6/e3e3/a1a1".to_string()),
+        (3, "rgb:f9f9/e2e2/afaf".to_string()),
+        (4, "rgb:8989/b4b4/fafa".to_string()),
+        (5, "rgb:cbcb/a6a6/f7f7".to_string()),
+        (6, "rgb:9494/e2e2/d5d5".to_string()),
+    ]));
+    assert_eq!(
+        screen.style.colors.exit_code_success.base,
+        zellij_utils::data::PaletteColor::Rgb((0xa6, 0xe3, 0xa1))
+    );
+    assert_eq!(
+        screen.default_mode_info.style.colors,
+        screen.style.colors
+    );
+}
+
+#[test]
+fn static_theme_ignores_osc_palette_updates_for_screen_styling() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, _capture) = create_new_screen_with_forward_capture(size);
+    let initial = screen.style.colors;
+    screen.dynamic_terminal_theme = false;
+
+    assert!(!screen.update_terminal_background_color("rgb:1e1e/1e1e/2e2e".to_string()));
+    assert!(!screen.update_terminal_foreground_color("rgb:cdcd/d6d6/f4f4".to_string()));
+    assert!(!screen.update_terminal_color_registers(vec![(2, "rgb:a6a6/e3e3/a1a1".to_string())]));
+    assert_eq!(screen.style.colors, initial);
+}
+
 // =====================================================================
 // (CSI 2031 / DSR 997) (dark/light theme changes)
 // =====================================================================

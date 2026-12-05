@@ -13,6 +13,7 @@ const LONE_ESC_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 const PARTIAL_REPLY_FLUSH_GUARD: Duration = Duration::from_millis(1000);
 use zellij_utils::{
     channels::SenderWithContext,
+    data::HostTerminalThemeMode,
     vendored::termwiz::input::{InputEvent, InputParser},
 };
 
@@ -23,6 +24,7 @@ pub(crate) fn stdin_loop(
     explicitly_disable_kitty_keyboard_protocol: bool,
     support_kitty_graphics_protocol: bool,
     query_host_theme: bool,
+    query_terminal_palette: bool,
     resize_sender: Option<std::sync::mpsc::Sender<()>>,
 ) {
     // On Windows we choose between the VT byte path (termwiz/kitty parsing)
@@ -31,23 +33,27 @@ pub(crate) fn stdin_loop(
     #[cfg(windows)]
     let use_vt_reader = use_vt_path() && enable_vt_input();
 
+    // On Windows native console, the crossterm event::read() loop
+    // reads INPUT_RECORDs via ReadConsoleInput — not raw bytes — so
+    // ANSI query responses can never be read on that path.
+    #[cfg(windows)]
+    let can_query_terminal = use_vt_reader;
+    #[cfg(not(windows))]
+    let can_query_terminal = true;
+
     // Send the startup host query string so the host terminal replies
     // with its live pixel dimensions, fg/bg, sync-output support, and
-    // palette registers. These replies will be classified by the
-    // continuous parser as they arrive and routed via `InputInstruction::
-    // AnsiStdinInstructions` — no deadline, no cache, no loading gate.
+    // (when the dynamic terminal theme is enabled) ANSI 0..15 palette
+    // registers. These replies will be classified by the continuous parser
+    // as they arrive and routed via `InputInstruction::AnsiStdinInstructions`
+    // — no deadline, no cache, no loading gate.
     {
-        // On Windows native console, the crossterm event::read() loop
-        // reads INPUT_RECORDs via ReadConsoleInput — not raw bytes — so
-        // ANSI query responses can never be read on that path.
-        #[cfg(windows)]
-        let can_query_terminal = use_vt_reader;
-        #[cfg(not(windows))]
-        let can_query_terminal = true;
-
         if can_query_terminal {
-            let query_string =
-                build_startup_query_string(support_kitty_graphics_protocol, query_host_theme);
+            let query_string = build_startup_query_string_with_palette(
+                support_kitty_graphics_protocol,
+                query_host_theme,
+                query_terminal_palette,
+            );
             {
                 let mut stdin_ansi_parser = stdin_ansi_parser.lock().unwrap();
                 stdin_ansi_parser.open_own_query_batch();
@@ -101,6 +107,8 @@ pub(crate) fn stdin_loop(
     // metadata).
     let mut kitty_parser = KittyKeyboardParser::new();
     let mut current_buffer = vec![];
+    let refresh_os_input = os_input.clone();
+    let mut last_host_theme_mode: Option<HostTerminalThemeMode> = None;
     let (stdin_tx, stdin_rx) = mpsc::sync_channel(32);
     let _stdin_pump = std::thread::Builder::new()
         .name("stdin_pump".to_string())
@@ -147,6 +155,27 @@ pub(crate) fn stdin_loop(
                             continue;
                         }
                         if !parse_output.replies.is_empty() {
+                            if can_query_terminal && query_terminal_palette {
+                                let mut should_refresh_palette = false;
+                                for reply in &parse_output.replies {
+                                    if let HostReply::HostTerminalThemeChanged(mode) = reply {
+                                        if last_host_theme_mode.is_some()
+                                            && last_host_theme_mode != Some(*mode)
+                                        {
+                                            should_refresh_palette = true;
+                                        }
+                                        last_host_theme_mode = Some(*mode);
+                                    }
+                                }
+                                if should_refresh_palette {
+                                    let query_string = build_terminal_palette_refresh_query();
+                                    let mut parser = stdin_ansi_parser.lock().unwrap();
+                                    parser.open_own_query_batch();
+                                    let mut stdout = refresh_os_input.get_stdout_writer();
+                                    let _ = stdout.write_all(query_string.as_bytes());
+                                    let _ = stdout.flush();
+                                }
+                            }
                             let _ = send_input_instructions.send(
                                 InputInstruction::AnsiStdinInstructions(parse_output.replies),
                             );
@@ -406,14 +435,45 @@ fn realign_current_buffer(current_buffer: &mut Vec<u8>, input_parser: &InputPars
 /// Build the fire-and-forget host-query batch sent at client startup.
 /// The host's replies refine `Screen`'s cached state asynchronously as
 /// they arrive; the UI does not block on them.
+#[cfg(test)]
 fn build_startup_query_string(
     support_kitty_graphics_protocol: bool,
     query_host_theme: bool,
+) -> String {
+    build_startup_query_string_with_palette(
+        support_kitty_graphics_protocol,
+        query_host_theme,
+        false,
+    )
+}
+
+fn build_ansi_palette_register_queries() -> String {
+    let mut query = String::with_capacity(16 * 10);
+    for index in 0..16 {
+        use std::fmt::Write;
+        let _ = write!(&mut query, "\u{1b}]4;{};?\u{1b}\\", index);
+    }
+    query
+}
+
+fn build_terminal_palette_refresh_query() -> String {
+    format!(
+        "\u{1b}]11;?\u{1b}\\\u{1b}]10;?\u{1b}\\{}\u{1b}[c",
+        build_ansi_palette_register_queries()
+    )
+}
+
+fn build_startup_query_string_with_palette(
+    support_kitty_graphics_protocol: bool,
+    query_host_theme: bool,
+    query_terminal_palette: bool,
 ) -> String {
     // <ESC>[14t => get text area size in pixels,
     // <ESC>[16t => get character cell size in pixels
     // <ESC>]11;?<ESC>\ => get background color
     // <ESC>]10;?<ESC>\ => get foreground color
+    // <ESC>]4;0..15;?<ESC>\ => get ANSI 0..15 palette registers (only when
+    // the dynamic `terminal` theme is configured)
     // <ESC>[?2026$p => get synchronised output mode
     // <ESC>_Ga=q,...<ESC>\ => probe kitty graphics support (omitted when the
     // protocol is disabled), answered by capable terminals only; the trailing
@@ -429,9 +489,18 @@ fn build_startup_query_string(
     } else {
         ""
     };
+    let palette_register_queries = if query_terminal_palette {
+        build_ansi_palette_register_queries()
+    } else {
+        String::new()
+    };
     format!(
-        "{}{}\u{1b}]11;?\u{1b}\u{5c}\u{1b}]10;?\u{1b}\u{5c}\u{1b}[?2026$p{}{}\u{1b}[?2027$p\u{1b}[c",
-        host_theme_query, PIXEL_SIZE_QUERY, kitty_graphics_probe, PROGRAM_STATUS_QUERY
+        "{}{}\u{1b}]11;?\u{1b}\u{5c}\u{1b}]10;?\u{1b}\u{5c}{}\u{1b}[?2026$p{}{}\u{1b}[?2027$p\u{1b}[c",
+        host_theme_query,
+        PIXEL_SIZE_QUERY,
+        palette_register_queries,
+        kitty_graphics_probe,
+        PROGRAM_STATUS_QUERY
     )
 }
 
@@ -564,5 +633,25 @@ mod tests {
         assert!(!query.contains("\u{1b}_G"));
         assert!(query.ends_with("\u{1b}[c"));
         assert!(query.starts_with("\u{1b}[14t\u{1b}[16t"));
+    }
+
+    #[test]
+    fn startup_query_includes_ansi_palette_registers_when_requested() {
+        let query = super::build_startup_query_string_with_palette(false, true, true);
+        let barrier_pos = query.find("\u{1b}[c").unwrap();
+        for idx in 0..16 {
+            let probe = format!("\u{1b}]4;{};?\u{1b}\\", idx);
+            let pos = query.find(&probe).expect("missing OSC 4 probe");
+            assert!(pos < barrier_pos);
+        }
+        assert_eq!(query.matches("\u{1b}]4;").count(), 16);
+    }
+
+    #[test]
+    fn terminal_palette_refresh_query_contains_bg_fg_ansi_and_barrier() {
+        let query = super::build_terminal_palette_refresh_query();
+        assert!(query.starts_with("\u{1b}]11;?\u{1b}\\\u{1b}]10;?\u{1b}\\"));
+        assert_eq!(query.matches("\u{1b}]4;").count(), 16);
+        assert!(query.ends_with("\u{1b}[c"));
     }
 }

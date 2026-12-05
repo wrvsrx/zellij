@@ -1249,6 +1249,7 @@ pub fn theme_names(config: &Config) -> Vec<String> {
         .keys()
         .cloned()
         .chain(built_in.iter().cloned())
+        .chain(std::iter::once(crate::consts::TERMINAL_THEME_NAME.to_string()))
         .collect();
     names.into_iter().collect()
 }

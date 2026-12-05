@@ -27,7 +27,7 @@ use super::terminal::TerminalConfig;
 use super::theme::{Theme, Themes, UiConfig};
 use super::web_client::WebClientConfig;
 use crate::cli::{CliArgs, Command};
-use crate::consts::{DEFAULT_LIGHT_THEME_NAME, DEFAULT_THEME_NAME};
+use crate::consts::{DEFAULT_LIGHT_THEME_NAME, DEFAULT_THEME_NAME, TERMINAL_THEME_NAME};
 use crate::envs::EnvironmentVariables;
 use crate::{home, setup};
 
@@ -275,9 +275,19 @@ impl Config {
     pub fn theme_config(&self, theme_name: Option<&String>) -> Option<Styling> {
         self.theme(theme_name).map(|theme| theme.palette)
     }
+    pub fn uses_dynamic_terminal_theme(&self) -> bool {
+        self.options.theme.as_deref() == Some(TERMINAL_THEME_NAME)
+            && self.themes.get_theme(TERMINAL_THEME_NAME).is_none()
+    }
     pub fn theme(&self, theme_name: Option<&String>) -> Option<Theme> {
         match &theme_name {
-            Some(theme_name) => self.themes.get_theme(theme_name).copied(),
+            Some(theme_name) => self.themes.get_theme(theme_name).copied().or_else(|| {
+                if theme_name.as_str() == TERMINAL_THEME_NAME {
+                    self.themes.get_theme("ansi").copied()
+                } else {
+                    None
+                }
+            }),
             None => self.themes.get_theme(DEFAULT_THEME_NAME).copied(),
         }
     }

@@ -1365,6 +1365,8 @@ pub fn start_client(
     }
 
     let on_force_close = config_options.on_force_close.unwrap_or_default();
+    let query_terminal_palette =
+        config_options.theme.as_deref() == Some(zellij_utils::consts::TERMINAL_THEME_NAME);
     let stdin_ansi_parser = Arc::new(Mutex::new(StdinAnsiParser::new()));
 
     let (resize_sender, resize_receiver) = std::sync::mpsc::channel::<()>();
@@ -1383,6 +1385,7 @@ pub fn start_client(
                     explicitly_disable_kitty_keyboard_protocol,
                     support_kitty_graphics_protocol,
                     !is_a_reconnect,
+                    query_terminal_palette,
                     Some(resize_sender),
                 )
             }

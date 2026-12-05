@@ -1302,6 +1302,7 @@ impl SessionMetaData {
                         .unwrap_or_else(Styling::default),
                     host_theme_dark,
                     host_theme_light,
+                    dynamic_terminal_theme: new_config.uses_dynamic_terminal_theme(),
                     explicit_theme_hue: new_config.options.explicit_theme_hue,
                     simplified_ui: new_config.options.simplified_ui.unwrap_or(false),
                     default_shell: new_config

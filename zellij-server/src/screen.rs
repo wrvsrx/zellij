@@ -118,7 +118,7 @@ use crate::{
 use zellij_utils::{
     data::{Event, InputMode, ModeInfo, Palette, PaletteColor, PluginCapabilities, Style},
     errors::{ContextType, ScreenContext},
-    input::get_mode_info,
+    input::{get_mode_info, terminal_theme::HostTerminalPalette},
     ipc::{ClientAttributes, PixelDimensions},
     nested_session::{self, NestedSessionCapability, NestedSessionMessage},
 };
@@ -871,6 +871,7 @@ pub enum ScreenInstruction {
         host_theme_dark: Option<Styling>,
         /// Resolved styling for `theme_light`. See `host_theme_dark`.
         host_theme_light: Option<Styling>,
+        dynamic_terminal_theme: bool,
         explicit_theme_hue: Option<ThemeHue>,
         simplified_ui: bool,
         default_shell: Option<PathBuf>,
@@ -2204,6 +2205,8 @@ pub(crate) struct Screen {
     configured_explicit_theme_hue: Option<ThemeHue>,
     host_theme_dark_styling: Option<Styling>,
     host_theme_light_styling: Option<Styling>,
+    dynamic_terminal_theme: bool,
+    host_terminal_palette: HostTerminalPalette,
     nested_session_handling: NestedSessionHandling,
     last_mobile_state_sent: HashMap<ClientId, MobileStatePayload>,
     pane_output_activity: HashMap<PaneId, Instant>,
@@ -2580,6 +2583,8 @@ impl Screen {
             configured_explicit_theme_hue: None,
             host_theme_dark_styling: None,
             host_theme_light_styling: None,
+            dynamic_terminal_theme: false,
+            host_terminal_palette: HostTerminalPalette::default(),
             nested_session_handling,
             last_mobile_state_sent: HashMap::new(),
             pane_output_activity: HashMap::new(),
@@ -3888,29 +3893,118 @@ impl Screen {
         }
     }
 
-    pub fn update_terminal_background_color(&mut self, background_color_instruction: String) {
+    pub fn update_terminal_background_color(
+        &mut self,
+        background_color_instruction: String,
+    ) -> bool {
         if let Some(AnsiCode::RgbCode((r, g, b))) =
             xparse_color(background_color_instruction.as_bytes())
         {
             let bg_palette_color = PaletteColor::Rgb((r, g, b));
             self.terminal_emulator_colors.borrow_mut().bg = bg_palette_color;
+            if self.host_terminal_palette.set_bg((r, g, b)) {
+                return self.apply_dynamic_terminal_theme_if_enabled();
+            }
         }
+        false
     }
 
-    pub fn update_terminal_foreground_color(&mut self, foreground_color_instruction: String) {
+    pub fn update_terminal_foreground_color(
+        &mut self,
+        foreground_color_instruction: String,
+    ) -> bool {
         if let Some(AnsiCode::RgbCode((r, g, b))) =
             xparse_color(foreground_color_instruction.as_bytes())
         {
             let fg_palette_color = PaletteColor::Rgb((r, g, b));
             self.terminal_emulator_colors.borrow_mut().fg = fg_palette_color;
+            if self.host_terminal_palette.set_fg((r, g, b)) {
+                return self.apply_dynamic_terminal_theme_if_enabled();
+            }
         }
+        false
     }
 
-    pub fn update_terminal_color_registers(&mut self, color_registers: Vec<(usize, String)>) {
-        let mut terminal_emulator_color_codes = self.terminal_emulator_color_codes.borrow_mut();
-        for (color_register, color_sequence) in color_registers {
-            terminal_emulator_color_codes.insert(color_register, color_sequence);
+    pub fn update_terminal_color_registers(
+        &mut self,
+        color_registers: Vec<(usize, String)>,
+    ) -> bool {
+        let mut palette_changed = false;
+        {
+            let mut terminal_emulator_color_codes =
+                self.terminal_emulator_color_codes.borrow_mut();
+            for (color_register, color_sequence) in color_registers {
+                if color_register < 16 {
+                    if let Some(AnsiCode::RgbCode((r, g, b))) =
+                        xparse_color(color_sequence.as_bytes())
+                    {
+                        palette_changed |=
+                            self.host_terminal_palette.set_ansi(color_register, (r, g, b));
+                    }
+                }
+                terminal_emulator_color_codes.insert(color_register, color_sequence);
+            }
         }
+        if palette_changed {
+            return self.apply_dynamic_terminal_theme_if_enabled();
+        }
+        false
+    }
+
+    fn apply_dynamic_terminal_theme_if_enabled(&mut self) -> bool {
+        if !self.dynamic_terminal_theme {
+            return false;
+        }
+        let Some(derived) = self.host_terminal_palette.derive_styling() else {
+            return false;
+        };
+        if derived == self.style.colors {
+            return false;
+        }
+        if let Err(err) = self.apply_theme_styling(derived) {
+            log::warn!("failed to apply derived terminal theme: {:?}", err);
+            return false;
+        }
+        true
+    }
+
+    fn apply_theme_styling(&mut self, theme: Styling) -> Result<()> {
+        self.style.colors = theme;
+        self.default_mode_info.update_theme(theme);
+        for tab in self.tabs.values_mut() {
+            tab.update_theme(theme);
+        }
+        // Iterate every connected client (active_tab_ids is the
+        // canonical "who is connected" map). Iterating
+        // self.mode_info.keys() would skip any client that has
+        // never manually changed mode.
+        let client_ids: Vec<ClientId> = self.active_tab_ids.keys().copied().collect();
+        let default_for_new = self.default_mode_info.clone();
+        for client_id in client_ids {
+            self.ensure_client_keybinds(client_id);
+            let mode_info = self
+                .mode_info
+                .entry(client_id)
+                .or_insert_with(|| default_for_new.clone());
+            mode_info.update_theme(theme);
+            let mode_info_clone = mode_info.clone();
+            // Push the freshly-themed mode_info into every tab's
+            // per-client mode_info map. `update_input_modes` below
+            // reads from THAT map (not Screen's) when fanning out
+            // ModeUpdate to plugins, so without this step plugins
+            // receive ModeUpdate carrying the *old* style and the
+            // status-bar / tab-bar do not repaint. Also mark the
+            // active pane for rerender so terminal panes refresh
+            // their borders/title using the new palette.
+            for tab in self.tabs.values_mut() {
+                tab.change_mode_info(mode_info_clone.clone(), client_id);
+                tab.mark_active_pane_for_rerender(client_id);
+            }
+        }
+        for tab in self.tabs.values_mut() {
+            tab.update_input_modes()?;
+        }
+        Ok(())
     }
 
     /// Enqueue a whitelisted host-terminal query from pane `pane_id`.
@@ -9643,41 +9737,7 @@ impl Screen {
             self.host_theme_dark_styling.is_some() && self.host_theme_light_styling.is_some();
         if auto_switch_enabled {
             if let Some(theme) = resolved {
-                self.style.colors = theme;
-                self.default_mode_info.update_theme(theme);
-                for tab in self.tabs.values_mut() {
-                    tab.update_theme(theme);
-                }
-                // Iterate every connected client (active_tab_ids is the
-                // canonical "who is connected" map). Iterating
-                // self.mode_info.keys() would skip any client that has
-                // never manually changed mode
-                let client_ids: Vec<ClientId> = self.active_tab_ids.keys().copied().collect();
-                let default_for_new = self.default_mode_info.clone();
-                for client_id in client_ids {
-                    self.ensure_client_keybinds(client_id);
-                    let mode_info = self
-                        .mode_info
-                        .entry(client_id)
-                        .or_insert_with(|| default_for_new.clone());
-                    mode_info.update_theme(theme);
-                    let mode_info_clone = mode_info.clone();
-                    // Push the freshly-themed mode_info into every tab's
-                    // per-client mode_info map. `update_input_modes` below
-                    // reads from THAT map (not Screen's) when fanning out
-                    // ModeUpdate to plugins, so without this step plugins
-                    // receive ModeUpdate carrying the *old* style and the
-                    // status-bar / tab-bar do not repaint. Also mark the
-                    // active pane for rerender so terminal panes refresh
-                    // their borders/title using the new palette.
-                    for tab in self.tabs.values_mut() {
-                        tab.change_mode_info(mode_info_clone.clone(), client_id);
-                        tab.mark_active_pane_for_rerender(client_id);
-                    }
-                }
-                for tab in self.tabs.values_mut() {
-                    tab.update_input_modes().with_context(err_context)?;
-                }
+                self.apply_theme_styling(theme).with_context(err_context)?;
             } else {
                 log::warn!(
                     "host theme auto-switch enabled but resolved styling missing for {:?}",
@@ -10835,6 +10895,7 @@ pub(crate) fn screen_thread_main(
     // continue to flow through `propagate_configuration_changes`.
     let host_theme_dark_styling = config.theme_dark().map(|theme| theme.palette);
     let host_theme_light_styling = config.theme_light().map(|theme| theme.palette);
+    let dynamic_terminal_theme = config.uses_dynamic_terminal_theme();
     if config.options.theme_dark.is_some() && host_theme_dark_styling.is_none() {
         log::warn!(
             "theme_dark='{}' not found in themes; auto-theme switch disabled for dark.",
@@ -10990,6 +11051,7 @@ pub(crate) fn screen_thread_main(
     screen.update_context_menu_enabled(config_options.context_menu_enabled.unwrap_or(true));
     screen.host_theme_dark_styling = host_theme_dark_styling;
     screen.host_theme_light_styling = host_theme_light_styling;
+    screen.dynamic_terminal_theme = dynamic_terminal_theme;
     screen.paste_buffer_read_enabled = dangerously_enable_paste_buffer_read;
     screen.swap_layout_notification = config_options.swap_layout_notification.unwrap_or(true);
     screen.update_grapheme_clusters(config_options.grapheme_clusters.unwrap_or(true));
@@ -13116,13 +13178,19 @@ pub(crate) fn screen_thread_main(
                 }
             },
             ScreenInstruction::TerminalBackgroundColor(background_color_instruction) => {
-                screen.update_terminal_background_color(background_color_instruction);
+                if screen.update_terminal_background_color(background_color_instruction) {
+                    screen.render(None)?;
+                }
             },
             ScreenInstruction::TerminalForegroundColor(background_color_instruction) => {
-                screen.update_terminal_foreground_color(background_color_instruction);
+                if screen.update_terminal_foreground_color(background_color_instruction) {
+                    screen.render(None)?;
+                }
             },
             ScreenInstruction::TerminalColorRegisters(color_registers) => {
-                screen.update_terminal_color_registers(color_registers);
+                if screen.update_terminal_color_registers(color_registers) {
+                    screen.render(None)?;
+                }
             },
             ScreenInstruction::SetKittyGraphicsSupport {
                 client_id,
@@ -14761,6 +14829,7 @@ pub(crate) fn screen_thread_main(
                 theme,
                 host_theme_dark,
                 host_theme_light,
+                dynamic_terminal_theme,
                 explicit_theme_hue,
                 simplified_ui,
                 default_shell,
@@ -14794,11 +14863,20 @@ pub(crate) fn screen_thread_main(
                 screen.update_context_menu_enabled(context_menu_enabled);
                 screen.host_theme_dark_styling = host_theme_dark;
                 screen.host_theme_light_styling = host_theme_light;
+                screen.dynamic_terminal_theme = dynamic_terminal_theme;
+                let effective_theme = if dynamic_terminal_theme {
+                    screen
+                        .host_terminal_palette
+                        .derive_styling()
+                        .unwrap_or(theme)
+                } else {
+                    theme
+                };
                 screen
                     .reconfigure(
                         keybinds,
                         default_mode,
-                        theme,
+                        effective_theme,
                         simplified_ui,
                         default_shell,
                         pane_frame_style,
