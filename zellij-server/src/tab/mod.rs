@@ -9280,6 +9280,12 @@ impl Tab {
         // changed mode) receive `Event::ModeUpdate` carrying the old
         // style and skip their re-render.
         self.default_mode_info.update_theme(theme);
+        // Also update any per-client `mode_info` entries already stored on
+        // this tab (e.g. copied from `Screen::mode_info` during `new_tab`
+        // before `add_client` populates `active_tab_ids`).
+        for mode_info in self.mode_info.borrow_mut().values_mut() {
+            mode_info.update_theme(theme);
+        }
         self.floating_panes.update_pane_themes(theme);
         self.tiled_panes.update_pane_themes(theme);
         for (_, pane) in self.suppressed_panes.values_mut() {

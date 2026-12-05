@@ -3974,11 +3974,26 @@ impl Screen {
         for tab in self.tabs.values_mut() {
             tab.update_theme(theme);
         }
-        // Iterate every connected client (active_tab_ids is the
-        // canonical "who is connected" map). Iterating
-        // self.mode_info.keys() would skip any client that has
-        // never manually changed mode.
-        let client_ids: Vec<ClientId> = self.active_tab_ids.keys().copied().collect();
+        // Update every known client:
+        // - `active_tab_ids` (clients attached to a tab, even if they never
+        //   manually changed mode),
+        // - `connected_clients`, and
+        // - any pre-populated `self.mode_info` entry (for example inserted by
+        //   `set_client_host_terminal_env` on startup before `ApplyLayout`
+        //   runs `add_client`). Skipping pre-populated `self.mode_info`
+        //   entries leaves `add_client` reading the stale initial theme
+        //   forever.
+        let mut client_ids: Vec<ClientId> = self.active_tab_ids.keys().copied().collect();
+        for client_id in self.connected_clients.borrow().keys() {
+            if !client_ids.contains(client_id) {
+                client_ids.push(*client_id);
+            }
+        }
+        for client_id in self.mode_info.keys() {
+            if !client_ids.contains(client_id) {
+                client_ids.push(*client_id);
+            }
+        }
         let default_for_new = self.default_mode_info.clone();
         for client_id in client_ids {
             self.ensure_client_keybinds(client_id);

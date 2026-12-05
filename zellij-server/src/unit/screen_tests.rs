@@ -10141,6 +10141,49 @@ fn dynamic_terminal_theme_updates_screen_styling_from_osc_replies() {
 }
 
 #[test]
+fn dynamic_terminal_theme_updates_prepopulated_mode_info_before_add_client() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, _capture) = create_new_screen_with_forward_capture(size);
+    screen.dynamic_terminal_theme = true;
+    let client_id: ClientId = 1;
+
+    // Simulate startup ordering: `SetClientHostTerminalEnv` populates
+    // `screen.mode_info[client_id]` with the fallback theme BEFORE `ApplyLayout`
+    // calls `add_client` (so `active_tab_ids` is still empty).
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("TERM".to_string(), "xterm-kitty".to_string());
+    screen.set_client_host_terminal_env(client_id, env);
+    assert!(screen.active_tab_ids.is_empty());
+    assert!(screen.mode_info.contains_key(&client_id));
+
+    assert!(screen.update_terminal_background_color("rgb:1e1e/1e1e/2e2e".to_string()));
+    assert!(screen.update_terminal_foreground_color("rgb:cdcd/d6d6/f4f4".to_string()));
+    assert!(screen.update_terminal_color_registers(vec![
+        (1, "rgb:f3f3/8b8b/a8a8".to_string()),
+        (2, "rgb:a6a6/e3e3/a1a1".to_string()),
+        (3, "rgb:f9f9/e2e2/afaf".to_string()),
+        (4, "rgb:8989/b4b4/fafa".to_string()),
+        (5, "rgb:f5f5/c2c2/e7e7".to_string()),
+        (6, "rgb:9494/e2e2/d5d5".to_string()),
+    ]));
+
+    let client_colors = screen
+        .mode_info
+        .get(&client_id)
+        .expect("pre-populated client mode_info must remain present")
+        .style
+        .colors;
+    assert_eq!(
+        client_colors, screen.style.colors,
+        "pre-populated client mode_info must receive the derived theme even before add_client"
+    );
+    assert_eq!(
+        client_colors.ribbon_selected.background,
+        zellij_utils::data::PaletteColor::Rgb((0xf5, 0xc2, 0xe7))
+    );
+}
+
+#[test]
 fn static_theme_ignores_osc_palette_updates_for_screen_styling() {
     let size = Size { cols: 80, rows: 20 };
     let (mut screen, _capture) = create_new_screen_with_forward_capture(size);
